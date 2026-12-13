@@ -18,7 +18,9 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from sklearn.linear_model import LinearRegression
 
-# 폰트 탐색 로그 폭증 억제 및 기본 폰트 지정
+# ==========================================
+# 1. 설정 및 상수 (Configuration)
+# ==========================================
 logging.getLogger('matplotlib.font_manager').setLevel(logging.ERROR)
 matplotlib.rcParams['font.family'] = 'sans-serif'
 matplotlib.rcParams['font.sans-serif'] = ['DejaVu Sans', 'Liberation Sans', 'sans-serif']
@@ -35,12 +37,16 @@ GRAPH_FILE = 'price_graph.png'
 TARGET_PRICE = 150
 
 
+# ==========================================
+# 2. 데이터 처리 및 유틸리티 (Data & Utils)
+# ==========================================
 def get_now_kst():
     """Timezone-aware UTC를 사용해 현재 KST(naive datetime)를 반환합니다."""
     return (datetime.now(timezone.utc) + timedelta(hours=9)).replace(tzinfo=None)
 
 
 def load_history(filepath):
+    """JSON 파일에서 과거 데이터를 불러옵니다."""
     if os.path.exists(filepath):
         with open(filepath, 'r', encoding='utf-8') as f:
             try:
@@ -52,11 +58,13 @@ def load_history(filepath):
 
 
 def save_history(filepath, history_data):
+    """업데이트된 데이터를 JSON 파일에 저장합니다."""
     with open(filepath, 'w', encoding='utf-8') as f:
         json.dump(history_data, f, ensure_ascii=False, indent=2)
 
 
 def extract_buy_url(price_element, default_url):
+    """가격 요소에서 가장 안전한 구매 링크를 추출합니다."""
     try:
         li_parent = price_element.find_element(By.XPATH, "./ancestor::li[1]")
         link_el = li_parent.find_element(By.CSS_SELECTOR, ".prod_pricelist li:first-child a")
@@ -76,6 +84,9 @@ def extract_buy_url(price_element, default_url):
     return default_url
 
 
+# ==========================================
+# 3. 그래프 생성 (Matplotlib & ML)
+# ==========================================
 def draw_graph(full_history):
     if not full_history:
         return None
@@ -113,6 +124,9 @@ def draw_graph(full_history):
     now_kst = get_now_kst()
     target_days_ago = now_kst - timedelta(days=21)
     recent_history = [item for item in parsed_history if item['dt_obj'] > target_days_ago]
+
+    if not recent_history:
+        recent_history = sorted(parsed_history, key=lambda x: x['dt_obj'])[-50:]
 
     exact_stats = {name: [] for name in ITEM_COLORS.keys()}
     daily_stats = {name: {} for name in ITEM_COLORS.keys()}
@@ -272,7 +286,6 @@ def draw_graph(full_history):
 
     ax.tick_params(colors='#64748b', labelsize=9)
 
-    # 라벨이 있는 시리즈가 있을 때만 범례를 그려 UserWarning 방지
     if plotted_series_count > 0:
         ax.legend(
             loc='lower right', frameon=True, facecolor='#ffffff', edgecolor='#e2e8f0',
@@ -284,18 +297,41 @@ def draw_graph(full_history):
     return GRAPH_FILE
 
 
+# ==========================================
+# 4. 가격 수집 (Selenium)
+# ==========================================
 def fetch_current_prices(driver, now_kst):
     current_results = {}
     now_str = now_kst.strftime('%Y-%m-%d %H:%M:%S')
-    wait = WebDriverWait(driver, 15)
+    wait = WebDriverWait(driver, 20)
+
+    selectors = [
+        "p.price_sect strong",
+        ".price_sect strong",
+        ".prod_pricelist .price_sect strong",
+    ]
 
     for item_name, url in ITEMS_INFO.items():
         try:
             driver.get(url)
-            price_element = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "p.price_sect strong")))
+            price_element = None
+            last_err = None
+
+            for sel in selectors:
+                try:
+                    price_element = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, sel)))
+                    if price_element.text.strip():
+                        break
+                except Exception as e:
+                    last_err = e
+
+            if price_element is None:
+                raise last_err or RuntimeError("Price element not found")
+
             digits = re.sub(r'[^0-9]', '', price_element.text)
             if not digits:
                 raise ValueError(f"Empty price text for {item_name}: {price_element.text!r}")
+
             clean_price = int(digits)
             buy_url = extract_buy_url(price_element, url)
 
@@ -306,11 +342,19 @@ def fetch_current_prices(driver, now_kst):
                 'buy_url': buy_url
             }
         except Exception as e:
-            print(f"Error fetching {item_name}: {e}")
+            title = ""
+            try:
+                title = driver.title
+            except Exception:
+                pass
+            print(f"Error fetching {item_name} (title={title!r}): {e}")
 
     return current_results
 
 
+# ==========================================
+# 5. 메인 로직 및 텔레그램 연동
+# ==========================================
 def build_messages(current_results, history, new_records_triggered, now_kst, graph_file):
     if new_records_triggered:
         header = f"💥💣 <b>[3주 최저가 갱신 ({', '.join(new_records_triggered)})!!]</b> 💣💥\n"
@@ -384,7 +428,11 @@ def main():
     options.add_argument('--headless=new')
     options.add_argument('--no-sandbox')
     options.add_argument('--disable-dev-shm-usage')
-    options.add_argument('user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64)')
+    options.add_argument('--disable-blink-features=AutomationControlled')
+    options.add_argument('--window-size=1920,1080')
+    options.add_argument('user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
+    options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    options.add_experimental_option('useAutomationExtension', False)
 
     driver = webdriver.Chrome(options=options)
     history = load_history(HISTORY_FILE)
